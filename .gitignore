@@ -1,0 +1,16 @@
+# bianry
+/tailfail
+
+# local database
+*.db
+*.db-shm
+*.db-wal
+
+# keys and secrets
+*.key
+.env
+.env.*
+
+# test and OS files
+*.out
+.DS_Store
