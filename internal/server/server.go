@@ -1,7 +1,9 @@
 package server
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,10 +18,13 @@ import (
 func Handler(devices *store.Store) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Println("health check time")
 		_, _ = w.Write([]byte("ok"))
 	})
 	mux.HandleFunc("POST /v1/devices", func(w http.ResponseWriter, r *http.Request) {
+		clientID, ok := requireClient(w, r, devices)
+		if !ok {
+			return
+		}
 		var input struct {
 			Name      string `json:"name"`
 			PublicKey string `json:"public_key"`
@@ -43,9 +48,13 @@ func Handler(devices *store.Store) http.Handler {
 			http.Error(w, "public_key must be base64 encoding of 32 bytes", http.StatusBadRequest)
 			return
 		}
-		device, err := devices.RegisterDevice(input.Name, input.PublicKey)
+		device, err := devices.RegisterDevice(clientID, input.Name, input.PublicKey)
 		if errors.Is(err, store.ErrDuplicatePublicKey) {
 			http.Error(w, "public_key already registered", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, store.ErrClientHasDevice) {
+			http.Error(w, "client already has a device", http.StatusConflict)
 			return
 		}
 		if err != nil {
@@ -63,6 +72,9 @@ func Handler(devices *store.Store) http.Handler {
 		})
 	})
 	mux.HandleFunc("GET /v1/devices", func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := requireClient(w, r, devices); !ok {
+			return
+		}
 		registered, err := devices.ListDevices()
 		if err != nil {
 			log.Printf("list devices: %v", err)
@@ -74,14 +86,43 @@ func Handler(devices *store.Store) http.Handler {
 	return mux
 }
 
-func Serve() error {
-	devices, err := store.Open("tailfail.db")
+func Serve(dbPath, listenAddress string) error {
+	devices, err := store.Open(dbPath)
 	if err != nil {
 		return err
 	}
-	fmt.Println("Starting server on port 8080...")
-	err = http.ListenAndServe("127.0.0.1:8080", Handler(devices))
+	fmt.Printf("Starting server on %s...\n", listenAddress)
+	err = http.ListenAndServe(listenAddress, Handler(devices))
 	return errors.Join(err, devices.Close())
+}
+
+func requireClient(w http.ResponseWriter, r *http.Request, devices *store.Store) (int64, bool) {
+	clientID, err := authenticatedClientID(r, devices)
+	if errors.Is(err, store.ErrUnknownToken) || errors.Is(err, errInvalidAuthorization) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return 0, false
+	}
+	if err != nil {
+		log.Printf("authenticate client: %v", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return 0, false
+	}
+	return clientID, true
+}
+
+var errInvalidAuthorization = errors.New("invalid authorization header")
+
+func authenticatedClientID(r *http.Request, devices *store.Store) (int64, error) {
+	parts := strings.Fields(r.Header.Get("Authorization"))
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
+		return 0, errInvalidAuthorization
+	}
+	token, err := base64.RawURLEncoding.Strict().DecodeString(parts[1])
+	if err != nil || len(token) != 32 {
+		return 0, errInvalidAuthorization
+	}
+	hash := sha256.Sum256(token)
+	return devices.ClientIDForToken(hex.EncodeToString(hash[:]))
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {

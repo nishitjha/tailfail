@@ -16,7 +16,9 @@ var migrations embed.FS
 
 var (
 	ErrDuplicatePublicKey = errors.New("public key already registered")
+	ErrClientHasDevice    = errors.New("client already has a device")
 	ErrNoAvailableIP      = errors.New("no available VPN IP")
+	ErrUnknownToken       = errors.New("unknown token")
 )
 
 type Device struct {
@@ -24,6 +26,7 @@ type Device struct {
 	Name           string `json:"name"`
 	PublicKey      string `json:"public_key"`
 	VPNIP          string `json:"vpn_ip"`
+	ClientID       *int64 `json:"client_id,omitempty"`
 	LocalEndpoint  string `json:"local_endpoint"`
 	PublicEndpoint string `json:"public_endpoint"`
 	LastSeen       string `json:"last_seen"`
@@ -48,6 +51,10 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if _, err := db.Exec("PRAGMA foreign_keys = ON"); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if err := migrate(db); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -59,7 +66,24 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
-func (s *Store) RegisterDevice(name, publicKey string) (Device, error) {
+func (s *Store) SetClientToken(name, tokenHash string) error {
+	_, err := s.db.Exec(`
+		INSERT INTO clients (name, token_hash) VALUES (?, ?)
+		ON CONFLICT(name) DO UPDATE SET token_hash = excluded.token_hash
+	`, name, tokenHash)
+	return err
+}
+
+func (s *Store) ClientIDForToken(tokenHash string) (int64, error) {
+	var id int64
+	err := s.db.QueryRow("SELECT id FROM clients WHERE token_hash = ?", tokenHash).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrUnknownToken
+	}
+	return id, err
+}
+
+func (s *Store) RegisterDevice(clientID int64, name, publicKey string) (Device, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -75,6 +99,13 @@ func (s *Store) RegisterDevice(name, publicKey string) (Device, error) {
 	}
 	if exists != 0 {
 		return Device{}, ErrDuplicatePublicKey
+	}
+
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM devices WHERE client_id = ?)", clientID).Scan(&exists); err != nil {
+		return Device{}, err
+	}
+	if exists != 0 {
+		return Device{}, ErrClientHasDevice
 	}
 
 	rows, err := tx.Query("SELECT vpn_ip FROM devices")
@@ -111,8 +142,8 @@ func (s *Store) RegisterDevice(name, publicKey string) (Device, error) {
 	}
 
 	result, err := tx.Exec(
-		"INSERT INTO devices (name, public_key, vpn_ip) VALUES (?, ?, ?) ON CONFLICT(public_key) DO NOTHING",
-		name, publicKey, vpnIP,
+		"INSERT INTO devices (client_id, name, public_key, vpn_ip) VALUES (?, ?, ?, ?) ON CONFLICT(public_key) DO NOTHING",
+		clientID, name, publicKey, vpnIP,
 	)
 	if err != nil {
 		return Device{}, err
@@ -131,12 +162,12 @@ func (s *Store) RegisterDevice(name, publicKey string) (Device, error) {
 	if err := tx.Commit(); err != nil {
 		return Device{}, err
 	}
-	return Device{ID: id, Name: name, PublicKey: publicKey, VPNIP: vpnIP}, nil
+	return Device{ID: id, Name: name, PublicKey: publicKey, VPNIP: vpnIP, ClientID: &clientID}, nil
 }
 
 func (s *Store) ListDevices() ([]Device, error) {
 	rows, err := s.db.Query(`
-		SELECT id, name, public_key, vpn_ip, local_endpoint, public_endpoint, last_seen
+		SELECT id, name, public_key, vpn_ip, client_id, local_endpoint, public_endpoint, last_seen
 		FROM devices
 		ORDER BY id
 	`)
@@ -148,16 +179,21 @@ func (s *Store) ListDevices() ([]Device, error) {
 	devices := make([]Device, 0)
 	for rows.Next() {
 		var device Device
+		var clientID sql.NullInt64
 		if err := rows.Scan(
 			&device.ID,
 			&device.Name,
 			&device.PublicKey,
 			&device.VPNIP,
+			&clientID,
 			&device.LocalEndpoint,
 			&device.PublicEndpoint,
 			&device.LastSeen,
 		); err != nil {
 			return nil, err
+		}
+		if clientID.Valid {
+			device.ClientID = &clientID.Int64
 		}
 		devices = append(devices, device)
 	}

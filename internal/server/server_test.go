@@ -2,7 +2,9 @@ package server
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -27,31 +29,49 @@ func TestHealthz(t *testing.T) {
 	}
 }
 
-func TestRegisterDevice(t *testing.T) {
-	handler := testHandler(t)
-	key := encodedKey(1)
+func TestDeviceEndpointsRequireValidToken(t *testing.T) {
+	handler, _, token := testHandler(t)
+	body := fmt.Sprintf(`{"name":"laptop","public_key":%q}`, encodedKey(1))
 
-	rec := request(handler, http.MethodPost, "/v1/devices", fmt.Sprintf(`{"name":"laptop","public_key":%q}`, key))
+	if rec := requestWithToken(handler, http.MethodPost, "/v1/devices", body, token); rec.Code != http.StatusCreated {
+		t.Fatalf("registration status = %d, want %d: %s", rec.Code, http.StatusCreated, rec.Body.String())
+	}
+	if rec := requestWithToken(handler, http.MethodGet, "/v1/devices", "", token); rec.Code != http.StatusOK {
+		t.Fatalf("list status = %d, want %d: %s", rec.Code, http.StatusOK, rec.Body.String())
+	}
 
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusCreated, rec.Body.String())
-	}
-	var response struct {
-		ID        int64  `json:"id"`
-		Name      string `json:"name"`
-		PublicKey string `json:"public_key"`
-		VPNIP     string `json:"vpn_ip"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
-		t.Fatal(err)
-	}
-	if response.ID == 0 || response.Name != "laptop" || response.PublicKey != key || response.VPNIP != "100.64.0.1" {
-		t.Fatalf("unexpected registration response: %+v", response)
+	wrongToken := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x42}, 32))
+	for _, pathAndMethod := range []struct {
+		method string
+		path   string
+	}{
+		{method: http.MethodPost, path: "/v1/devices"},
+		{method: http.MethodGet, path: "/v1/devices"},
+	} {
+		for i, candidate := range []string{"", wrongToken} {
+			rec := requestWithToken(handler, pathAndMethod.method, pathAndMethod.path, body, candidate)
+			if rec.Code != http.StatusUnauthorized {
+				kind := []string{"missing", "unknown"}[i]
+				t.Errorf("%s %s with %s token: status = %d, want %d", pathAndMethod.method, pathAndMethod.path, kind, rec.Code, http.StatusUnauthorized)
+			}
+		}
 	}
 }
 
-func TestRegisterDeviceRejectsBadInputAndDuplicateKey(t *testing.T) {
-	handler := testHandler(t)
+func TestReplacingClientTokenInvalidatesPreviousToken(t *testing.T) {
+	handler, devices, oldToken := testHandler(t)
+	newToken := setClientToken(t, devices, "test-client", bytes.Repeat([]byte{0x31}, 32))
+
+	if rec := requestWithToken(handler, http.MethodGet, "/v1/devices", "", oldToken); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("old token status = %d, want %d", rec.Code, http.StatusUnauthorized)
+	}
+	if rec := requestWithToken(handler, http.MethodGet, "/v1/devices", "", newToken); rec.Code != http.StatusOK {
+		t.Fatalf("new token status = %d, want %d", rec.Code, http.StatusOK)
+	}
+}
+
+func TestRegisterDeviceRejectsBadInputAndDuplicates(t *testing.T) {
+	handler, _, token := testHandler(t)
 	invalidBodies := []string{
 		`{`,
 		`{"name":"","public_key":"` + encodedKey(1) + `"}`,
@@ -59,33 +79,41 @@ func TestRegisterDeviceRejectsBadInputAndDuplicateKey(t *testing.T) {
 		`{"name":"laptop","public_key":"` + base64.StdEncoding.EncodeToString([]byte("short")) + `"}`,
 	}
 	for _, body := range invalidBodies {
-		rec := request(handler, http.MethodPost, "/v1/devices", body)
+		rec := requestWithToken(handler, http.MethodPost, "/v1/devices", body, token)
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("body %q: status = %d, want %d", body, rec.Code, http.StatusBadRequest)
 		}
 	}
 
 	body := fmt.Sprintf(`{"name":"laptop","public_key":%q}`, encodedKey(2))
-	if rec := request(handler, http.MethodPost, "/v1/devices", body); rec.Code != http.StatusCreated {
+	if rec := requestWithToken(handler, http.MethodPost, "/v1/devices", body, token); rec.Code != http.StatusCreated {
 		t.Fatalf("first registration status = %d, want %d", rec.Code, http.StatusCreated)
 	}
-	if rec := request(handler, http.MethodPost, "/v1/devices", body); rec.Code != http.StatusConflict {
-		t.Fatalf("duplicate registration status = %d, want %d", rec.Code, http.StatusConflict)
+	if rec := requestWithToken(handler, http.MethodPost, "/v1/devices", body, token); rec.Code != http.StatusConflict {
+		t.Fatalf("duplicate public key status = %d, want %d", rec.Code, http.StatusConflict)
+	}
+	differentKeyBody := fmt.Sprintf(`{"name":"laptop","public_key":%q}`, encodedKey(3))
+	if rec := requestWithToken(handler, http.MethodPost, "/v1/devices", differentKeyBody, token); rec.Code != http.StatusConflict {
+		t.Fatalf("second device status = %d, want %d", rec.Code, http.StatusConflict)
 	}
 }
 
 func TestConcurrentRegistrationsHaveUniqueIPs(t *testing.T) {
-	handler := testHandler(t)
+	handler, devices, _ := testHandler(t)
 	const count = 12
 	results := make(chan *httptest.ResponseRecorder, count)
-	var wg sync.WaitGroup
+	tokens := make([]string, count)
+	for i := range tokens {
+		tokens[i] = setClientToken(t, devices, fmt.Sprintf("client-%d", i), bytes.Repeat([]byte{byte(i + 1)}, 32))
+	}
 
+	var wg sync.WaitGroup
 	for i := 0; i < count; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
 			body := fmt.Sprintf(`{"name":"device-%d","public_key":%q}`, i, encodedKey(byte(i+1)))
-			results <- request(handler, http.MethodPost, "/v1/devices", body)
+			results <- requestWithToken(handler, http.MethodPost, "/v1/devices", body, tokens[i])
 		}(i)
 	}
 	wg.Wait()
@@ -113,29 +141,36 @@ func TestConcurrentRegistrationsHaveUniqueIPs(t *testing.T) {
 }
 
 func TestListDevices(t *testing.T) {
-	handler := testHandler(t)
-	for i, name := range []string{"laptop", "phone"} {
-		body := fmt.Sprintf(`{"name":%q,"public_key":%q}`, name, encodedKey(byte(i+1)))
-		if rec := request(handler, http.MethodPost, "/v1/devices", body); rec.Code != http.StatusCreated {
+	handler, devices, firstToken := testHandler(t)
+	secondToken := setClientToken(t, devices, "second-client", bytes.Repeat([]byte{0x22}, 32))
+	for i, entry := range []struct {
+		name  string
+		token string
+	}{
+		{name: "laptop", token: firstToken},
+		{name: "phone", token: secondToken},
+	} {
+		body := fmt.Sprintf(`{"name":%q,"public_key":%q}`, entry.name, encodedKey(byte(i+1)))
+		if rec := requestWithToken(handler, http.MethodPost, "/v1/devices", body, entry.token); rec.Code != http.StatusCreated {
 			t.Fatalf("registration status = %d, want %d: %s", rec.Code, http.StatusCreated, rec.Body.String())
 		}
 	}
 
-	rec := request(handler, http.MethodGet, "/v1/devices", "")
+	rec := requestWithToken(handler, http.MethodGet, "/v1/devices", "", firstToken)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusOK, rec.Body.String())
 	}
-	var devices []map[string]json.RawMessage
-	if err := json.Unmarshal(rec.Body.Bytes(), &devices); err != nil {
+	var listed []map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &listed); err != nil {
 		t.Fatal(err)
 	}
-	if len(devices) != 2 {
-		t.Fatalf("got %d devices, want 2", len(devices))
+	if len(listed) != 2 {
+		t.Fatalf("got %d devices, want 2", len(listed))
 	}
-	if _, ok := devices[0]["token_hash"]; ok {
-		t.Fatal("device list exposed token_hash")
-	}
-	for _, device := range devices {
+	for _, device := range listed {
+		if _, ok := device["token_hash"]; ok {
+			t.Fatal("device list exposed token_hash")
+		}
 		var name string
 		if err := json.Unmarshal(device["name"], &name); err != nil {
 			t.Fatal(err)
@@ -146,7 +181,7 @@ func TestListDevices(t *testing.T) {
 	}
 }
 
-func testHandler(t *testing.T) http.Handler {
+func testHandler(t *testing.T) (http.Handler, *store.Store, string) {
 	t.Helper()
 	devices, err := store.Open(t.TempDir() + "/tailfail.db")
 	if err != nil {
@@ -157,11 +192,24 @@ func testHandler(t *testing.T) http.Handler {
 			t.Errorf("close store: %v", err)
 		}
 	})
-	return Handler(devices)
+	token := setClientToken(t, devices, "test-client", bytes.Repeat([]byte{0xa5}, 32))
+	return Handler(devices), devices, token
 }
 
-func request(handler http.Handler, method, path, body string) *httptest.ResponseRecorder {
+func setClientToken(t *testing.T, devices *store.Store, name string, token []byte) string {
+	t.Helper()
+	hash := sha256.Sum256(token)
+	if err := devices.SetClientToken(name, hex.EncodeToString(hash[:])); err != nil {
+		t.Fatal(err)
+	}
+	return base64.RawURLEncoding.EncodeToString(token)
+}
+
+func requestWithToken(handler http.Handler, method, path, body, token string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	return rec
